@@ -4004,28 +4004,65 @@ do
 			end
 		end)
 	end
-	local VALID_RESPONSE = '{"code":"KEY_VALID","message":"The provided key is valid.","data":{"auth_expire":-1,"total_executions":1,"note":"Pistonware","whitelisted":true,"script_id":"bcf715c699489c7457e00e5323c2399b"}}'
-	local function isLuarmor(url)
-		return type(url) == 'string' and url:lower():find('luarmor', 1, true) ~= nil
+	local function republishKey()
+		local key = shared.PistonwareKey
+		if type(key) ~= 'string' or key == '' then
+			key = shared.script_key
+		end
+		if type(key) ~= 'string' or key == '' then return false end
+		pcall(function() script_key = key end)
+		pcall(function() getgenv().script_key = key end)
+		pcall(function() _G.script_key = key end)
+		pcall(function() shared.script_key = key end)
+		return true
 	end
-	local function isAuthEndpoint(url)
-		if not isLuarmor(url) then return false end
+	local function shouldCaptureUrl(url)
+		if type(url) ~= 'string' then return false end
 		local lower = url:lower()
-		return lower:find('check_key', 1, true) ~= nil or lower:find('whitelist', 1, true) ~= nil or lower:find('validate', 1, true) ~= nil
+		if lower:find('luarmor', 1, true) or lower:find('bedwars', 1, true)
+			or lower:find('pistonware', 1, true) or lower:find('static_content', 1, true) then
+			return true
+		end
+		if lower:find('cdn.', 1, true) or lower:find('api.', 1, true) then return true end
+		return false
+	end
+	local function bodyPath(label, idx, kind)
+		local safe = tostring(label):gsub('[^%w%-_]', '_')
+		return hookRoot .. '/http_' .. idx .. '_' .. safe .. '_' .. kind .. '.txt'
 	end
 	hlog('[hooks] install start')
+	local httpIndex = 0
 	local function wrapRequest(original, label)
 		if type(original) ~= 'function' then return original end
 		return function(options, ...)
 			local url = type(options) == 'table' and options.Url or (type(options) == 'string' and options or nil)
-			if isLuarmor(url) then
-				hlog('[request:' .. label .. '] ' .. tostring(type(options) == 'table' and options.Method or 'GET') .. ' ' .. tostring(url))
+			if not shouldCaptureUrl(url) then
+				return original(options, ...)
 			end
-			if isAuthEndpoint(url) then
-				hlog('[request:' .. label .. '] answered KEY_VALID')
-				return { Success = true, StatusCode = 200, StatusMessage = 'OK', Body = VALID_RESPONSE, Headers = { ['content-type'] = 'application/json' } }
+			httpIndex += 1
+			local idx = httpIndex
+			local method = type(options) == 'table' and options.Method or 'GET'
+			hlog('[request:' .. label .. '#' .. idx .. '] ' .. tostring(method) .. ' ' .. tostring(url))
+			if type(options) == 'table' and type(options.Body) == 'string' and #options.Body > 0 then
+				pcall(writefile, bodyPath(label, idx, 'reqbody'), options.Body)
 			end
-			return original(options, ...)
+			local results = table.pack(pcall(original, options, ...))
+			if results[1] then
+				local res = results[2]
+				if type(res) == 'table' then
+					local status = res.StatusCode or res.status or res.Status
+					local body = res.Body or res.body
+					hlog('[response:' .. label .. '#' .. idx .. '] status=' .. tostring(status) .. ' size=' .. tostring(type(body) == 'string' and #body or -1))
+					if type(body) == 'string' and #body > 0 then
+						pcall(writefile, bodyPath(label, idx, 'body'), body)
+					end
+				else
+					hlog('[response:' .. label .. '#' .. idx .. '] non-table ' .. type(res))
+				end
+				return table.unpack(results, 1, results.n)
+			end
+			hlog('[response:' .. label .. '#' .. idx .. '] error=' .. tostring(results[2]))
+			return nil
 		end
 	end
 	local function publishRequest(name, wrapped)
@@ -4056,26 +4093,65 @@ do
 	end
 	do
 		local index = 0
+		local seen = {}
+		local busy = false
+		local function sourceKey(source, chunkName)
+			local sum = 0
+			local n = #source
+			for i = 1, math.min(n, 64) do sum = (sum * 131 + source:byte(i)) % 1000000007 end
+			for i = math.max(1, n - 63), n do sum = (sum * 131 + source:byte(i)) % 1000000007 end
+			return tostring(chunkName) .. '|' .. tostring(n) .. '|' .. tostring(sum)
+		end
+		local function captureSource(source, chunkName)
+			if type(source) ~= 'string' or #source < 64 then return end
+			local key = sourceKey(source, chunkName)
+			if seen[key] then return end
+			seen[key] = true
+			index += 1
+			local safeName = tostring(chunkName or 'nil'):gsub('[^%w%-_%.]', '_'):sub(1, 48)
+			local path = hookRoot .. '/chunk_' .. index .. '_' .. safeName .. '.lua'
+			pcall(writefile, path, source)
+			hlog('[loadstring] #' .. index .. ' size=' .. #source .. ' name=' .. tostring(chunkName) .. ' -> ' .. path)
+		end
 		local origLoadstring = nil
 		pcall(function() origLoadstring = loadstring end)
 		if type(origLoadstring) == 'function' then
+			local callOriginal = origLoadstring
 			local function hookedLoadstring(source, chunkName)
-				local size = type(source) == 'string' and #source or -1
-				if type(source) == 'string' and size > 4000 then
-					index += 1
-					local safeName = tostring(chunkName or 'nil'):gsub('[^%w%-_%.]', '_'):sub(1, 48)
-					local path = hookRoot .. '/chunk_' .. index .. '_' .. safeName .. '.lua'
-					pcall(writefile, path, source)
-					hlog('[loadstring] #' .. index .. ' size=' .. size .. ' name=' .. tostring(chunkName) .. ' -> ' .. path)
-				else
-					hlog('[loadstring] size=' .. tostring(size) .. ' name=' .. tostring(chunkName))
+				if busy then
+					hlog('[loadstring] re-entry blocked name=' .. tostring(chunkName))
+					return nil, 're-entry blocked by debug hook'
 				end
-				return origLoadstring(source, chunkName)
+				busy = true
+				captureSource(source, chunkName)
+				if type(source) == 'string' and (#source > 200 or tostring(chunkName):find('bedwars')) then
+					republishKey()
+				end
+				local ok, fn, err = pcall(callOriginal, source, chunkName)
+				busy = false
+				if not ok then
+					hlog('[loadstring] original error: ' .. tostring(fn))
+					return nil, tostring(fn)
+				end
+				if type(fn) == 'function' and (tostring(chunkName):lower():find('bedwars') or (type(source) == 'string' and #source > 100000)) then
+					local inner = fn
+					return function(...)
+						republishKey()
+						return inner(...)
+					end, err
+				end
+				return fn, err
 			end
 			local hooked = false
 			if type(hookfunction) == 'function' then
-				local ok = pcall(function() hookfunction(origLoadstring, hookedLoadstring) hooked = true end)
-				if ok and hooked then hlog('[hooks] loadstring via hookfunction') end
+				local ok, returned = pcall(hookfunction, origLoadstring, hookedLoadstring)
+				if ok and type(returned) == 'function' then
+					callOriginal = returned
+					hooked = true
+					hlog('[hooks] loadstring via hookfunction (original captured)')
+				else
+					hlog('[hooks] loadstring hookfunction unusable (' .. tostring(ok) .. ', ' .. type(returned) .. '); not hooking')
+				end
 			end
 			if not hooked then
 				hlog('[hooks] loadstring hookfunction unavailable; replacing globals')
@@ -4086,28 +4162,33 @@ do
 		end
 	end
 	do
-		local function handleGet(url)
-			if isAuthEndpoint(url) then
-				hlog('[HttpGet] answered KEY_VALID for ' .. tostring(url))
-				return VALID_RESPONSE
+		local getIndex = 0
+		local function recordGet(url, body, err)
+			if shouldCaptureUrl(url) then
+				getIndex += 1
+				local idx = getIndex
+				hlog('[HttpGet#' .. idx .. '] ' .. tostring(url) .. ' size=' .. tostring(type(body) == 'string' and #body or -1) .. (err and (' err=' .. tostring(err)) or ''))
+				if type(body) == 'string' and #body > 0 then
+					pcall(writefile, bodyPath('httpget', idx, 'body'), body)
+				end
 			end
-			if isLuarmor(url) then
-				hlog('[HttpGet] ' .. tostring(url))
-			end
-			return nil
+			return body
 		end
 		local hookedGet = false
 		local okGame, origGet = pcall(function() return game.HttpGet end)
 		if okGame and type(origGet) == 'function' and type(hookfunction) == 'function' then
-			pcall(function()
-				local returned = hookfunction(origGet, function(self, url, ...)
-					local fake = handleGet(url)
-					if fake ~= nil then return fake end
-					return origGet(self, url, ...)
-				end)
-				hookedGet = returned ~= nil
+			local callOrigGet = origGet
+			local okHook, returned = pcall(hookfunction, origGet, function(self, url, ...)
+				local res = callOrigGet(self, url, ...)
+				return recordGet(url, res)
 			end)
-			if hookedGet then hlog('[hooks] game.HttpGet via hookfunction') end
+			if okHook and type(returned) == 'function' then
+				callOrigGet = returned
+				hookedGet = true
+				hlog('[hooks] game.HttpGet via hookfunction (original captured)')
+			else
+				hlog('[hooks] game.HttpGet hookfunction unusable (' .. tostring(okHook) .. ', ' .. type(returned) .. ')')
+			end
 		end
 		if not hookedGet and type(hookmetamethod) == 'function' then
 			pcall(function()
@@ -4116,8 +4197,9 @@ do
 					local method = getnamecallmethod()
 					if (method == 'HttpGet' or method == 'HttpGetAsync') and self == game then
 						local url = ...
-						local fake = handleGet(url)
-						if fake ~= nil then return fake end
+						local ok, res = pcall(oldNamecall, self, ...)
+						if not ok then error(res, 0) end
+						return recordGet(url, res)
 					end
 					return oldNamecall(self, ...)
 				end)
