@@ -3022,8 +3022,9 @@ do
 
 	-- PISTONWARE AUTH BYPASS: authenticate locally, never contact LuaArmor.
 	do
-		local bypassKey = 'pistonware-bypass-key-0001'
+		local bypassKey = 'a1b2c3d4e5f60718293a4b5c6d7e8f90'
 		authenticate(bypassKey)
+		shared.script_key = bypassKey
 		rememberExpiry({ data = { auth_expire = -1 } })
 		pcall(function() pistonwareBuffer.print('auth.bypass', 'key gate skipped') end)
 	end
@@ -3980,6 +3981,153 @@ end
 shared.PistonwareBootPending = bootPendingPath
 if bootPendingPath then
 	pcall(writefile, bootPendingPath, tostring(os.time())..' '..tostring(release.version))
+end
+
+--[[ PISTONWARE AUTH BYPASS (payload layer): the loader gate is skipped above, but the
+Luarmor-protected bedwars payload validates script_key itself at runtime. These hooks capture the
+payload source and its HTTP traffic, and answer check_key calls with KEY_VALID. ]]
+do
+	local hookRoot = 'pistonware_debug'
+	pcall(function()
+		if type(isfolder) == 'function' and type(makefolder) == 'function' and not isfolder(hookRoot) then
+			makefolder(hookRoot)
+		end
+	end)
+	local hookLogPath = hookRoot .. '/debug.log'
+	local function hlog(message)
+		pcall(function()
+			local line = tostring(message) .. '\n'
+			if type(appendfile) == 'function' then
+				appendfile(hookLogPath, line)
+			elseif type(writefile) == 'function' then
+				writefile(hookLogPath, line)
+			end
+		end)
+	end
+	local VALID_RESPONSE = '{"code":"KEY_VALID","message":"The provided key is valid.","data":{"auth_expire":-1,"total_executions":1,"note":"Pistonware","whitelisted":true,"script_id":"bcf715c699489c7457e00e5323c2399b"}}'
+	local function isLuarmor(url)
+		return type(url) == 'string' and url:lower():find('luarmor', 1, true) ~= nil
+	end
+	local function isAuthEndpoint(url)
+		if not isLuarmor(url) then return false end
+		local lower = url:lower()
+		return lower:find('check_key', 1, true) ~= nil or lower:find('whitelist', 1, true) ~= nil or lower:find('validate', 1, true) ~= nil
+	end
+	hlog('[hooks] install start')
+	local function wrapRequest(original, label)
+		if type(original) ~= 'function' then return original end
+		return function(options, ...)
+			local url = type(options) == 'table' and options.Url or (type(options) == 'string' and options or nil)
+			if isLuarmor(url) then
+				hlog('[request:' .. label .. '] ' .. tostring(type(options) == 'table' and options.Method or 'GET') .. ' ' .. tostring(url))
+			end
+			if isAuthEndpoint(url) then
+				hlog('[request:' .. label .. '] answered KEY_VALID')
+				return { Success = true, StatusCode = 200, StatusMessage = 'OK', Body = VALID_RESPONSE, Headers = { ['content-type'] = 'application/json' } }
+			end
+			return original(options, ...)
+		end
+	end
+	local function publishRequest(name, wrapped)
+		if type(wrapped) ~= 'function' then return end
+		if name == 'request' then pcall(function() request = wrapped end) pcall(function() getgenv().request = wrapped end) pcall(function() _G.request = wrapped end) end
+		if name == 'http_request' then pcall(function() http_request = wrapped end) pcall(function() getgenv().http_request = wrapped end) pcall(function() _G.http_request = wrapped end) end
+		if name == 'httprequest' then pcall(function() httprequest = wrapped end) pcall(function() getgenv().httprequest = wrapped end) pcall(function() _G.httprequest = wrapped end) end
+	end
+	do
+		local ok, orig = pcall(function() return request end)
+		if ok and type(orig) == 'function' then publishRequest('request', wrapRequest(orig, 'request')) end
+		ok, orig = pcall(function() return http_request end)
+		if ok and type(orig) == 'function' then publishRequest('http_request', wrapRequest(orig, 'http_request')) end
+		ok, orig = pcall(function() return httprequest end)
+		if ok and type(orig) == 'function' then publishRequest('httprequest', wrapRequest(orig, 'httprequest')) end
+		ok, orig = pcall(function() return syn end)
+		if ok and type(orig) == 'table' and type(orig.request) == 'function' then
+			pcall(function() orig.request = wrapRequest(orig.request, 'syn.request') end)
+		end
+		ok, orig = pcall(function() return http end)
+		if ok and type(orig) == 'table' and type(orig.request) == 'function' then
+			pcall(function() orig.request = wrapRequest(orig.request, 'http.request') end)
+		end
+		ok, orig = pcall(function() return fluxus end)
+		if ok and type(orig) == 'table' and type(orig.request) == 'function' then
+			pcall(function() orig.request = wrapRequest(orig.request, 'fluxus.request') end)
+		end
+	end
+	do
+		local index = 0
+		local origLoadstring = nil
+		pcall(function() origLoadstring = loadstring end)
+		if type(origLoadstring) == 'function' then
+			local function hookedLoadstring(source, chunkName)
+				local size = type(source) == 'string' and #source or -1
+				if type(source) == 'string' and size > 4000 then
+					index += 1
+					local safeName = tostring(chunkName or 'nil'):gsub('[^%w%-_%.]', '_'):sub(1, 48)
+					local path = hookRoot .. '/chunk_' .. index .. '_' .. safeName .. '.lua'
+					pcall(writefile, path, source)
+					hlog('[loadstring] #' .. index .. ' size=' .. size .. ' name=' .. tostring(chunkName) .. ' -> ' .. path)
+				else
+					hlog('[loadstring] size=' .. tostring(size) .. ' name=' .. tostring(chunkName))
+				end
+				return origLoadstring(source, chunkName)
+			end
+			local hooked = false
+			if type(hookfunction) == 'function' then
+				local ok = pcall(function() hookfunction(origLoadstring, hookedLoadstring) hooked = true end)
+				if ok and hooked then hlog('[hooks] loadstring via hookfunction') end
+			end
+			if not hooked then
+				hlog('[hooks] loadstring hookfunction unavailable; replacing globals')
+				pcall(function() loadstring = hookedLoadstring end)
+				pcall(function() getgenv().loadstring = hookedLoadstring end)
+				pcall(function() _G.loadstring = hookedLoadstring end)
+			end
+		end
+	end
+	do
+		local function handleGet(url)
+			if isAuthEndpoint(url) then
+				hlog('[HttpGet] answered KEY_VALID for ' .. tostring(url))
+				return VALID_RESPONSE
+			end
+			if isLuarmor(url) then
+				hlog('[HttpGet] ' .. tostring(url))
+			end
+			return nil
+		end
+		local hookedGet = false
+		local okGame, origGet = pcall(function() return game.HttpGet end)
+		if okGame and type(origGet) == 'function' and type(hookfunction) == 'function' then
+			pcall(function()
+				local returned = hookfunction(origGet, function(self, url, ...)
+					local fake = handleGet(url)
+					if fake ~= nil then return fake end
+					return origGet(self, url, ...)
+				end)
+				hookedGet = returned ~= nil
+			end)
+			if hookedGet then hlog('[hooks] game.HttpGet via hookfunction') end
+		end
+		if not hookedGet and type(hookmetamethod) == 'function' then
+			pcall(function()
+				local oldNamecall
+				oldNamecall = hookmetamethod(game, '__namecall', function(self, ...)
+					local method = getnamecallmethod()
+					if (method == 'HttpGet' or method == 'HttpGetAsync') and self == game then
+						local url = ...
+						local fake = handleGet(url)
+						if fake ~= nil then return fake end
+					end
+					return oldNamecall(self, ...)
+				end)
+				hookedGet = true
+				hlog('[hooks] game.HttpGet via hookmetamethod')
+			end)
+		end
+		if not hookedGet then hlog('[hooks] game.HttpGet hook failed; request hooks still active') end
+	end
+	hlog('[hooks] install done')
 end
 
 --[[ Runs main.lua under xpcall, so a failure shows on the console line instead of leaving the window on
