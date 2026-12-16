@@ -3021,8 +3021,31 @@ do
 	shared.PistonwareAuthenticated = nil
 
 	-- PISTONWARE AUTH BYPASS: authenticate locally, never contact LuaArmor.
+	-- Prefer any real key the user supplied (script_key, getgenv, _G, shared, saved file)
+	-- so the protected payload can still authenticate upstream when needed.
 	do
-		local bypassKey = 'a1b2c3d4e5f60718293a4b5c6d7e8f90'
+		local bypassKey = nil
+		local function normalizeKey(value)
+			if type(value) ~= 'string' then return nil end
+			local cleaned = value:gsub('%s+', '')
+			if #cleaned >= 16 then return cleaned end
+			return nil
+		end
+		local getters = {
+			function() return script_key end,
+			function() return getgenv().script_key end,
+			function() return _G.script_key end,
+			function() return shared.PistonwareKey end,
+			function() return readSavedKey() end,
+		}
+		for _, getter in ipairs(getters) do
+			local ok, value = pcall(getter)
+			if ok then
+				local candidate = normalizeKey(value)
+				if candidate then bypassKey = candidate break end
+			end
+		end
+		if not bypassKey then bypassKey = 'a1b2c3d4e5f60718293a4b5c6d7e8f90' end
 		authenticate(bypassKey)
 		shared.script_key = bypassKey
 		rememberExpiry({ data = { auth_expire = -1 } })
@@ -4046,6 +4069,16 @@ do
 			if type(options) == 'table' and type(options.Body) == 'string' and #options.Body > 0 then
 				pcall(writefile, bodyPath(label, idx, 'reqbody'), options.Body)
 			end
+			if type(options) == 'table' and type(options.Headers) == 'table' then
+				local parts = {}
+				for key, value in pairs(options.Headers) do
+					table.insert(parts, tostring(key) .. ': ' .. tostring(value))
+				end
+				table.sort(parts)
+				pcall(writefile, bodyPath(label, idx, 'headers'), table.concat(parts, '\n'))
+			elseif type(options) == 'table' and type(options.Headers) == 'string' then
+				pcall(writefile, bodyPath(label, idx, 'headers'), options.Headers)
+			end
 			local results = table.pack(pcall(original, options, ...))
 			if results[1] then
 				local res = results[2]
@@ -4056,13 +4089,18 @@ do
 					if type(body) == 'string' and #body > 0 then
 						pcall(writefile, bodyPath(label, idx, 'body'), body)
 					end
+				elseif type(res) == 'string' then
+					hlog('[response:' .. label .. '#' .. idx .. '] string size=' .. tostring(#res))
+					if #res > 0 then
+						pcall(writefile, bodyPath(label, idx, 'body'), res)
+					end
 				else
 					hlog('[response:' .. label .. '#' .. idx .. '] non-table ' .. type(res))
 				end
-				return table.unpack(results, 1, results.n)
+				return table.unpack(results, 2, results.n)
 			end
 			hlog('[response:' .. label .. '#' .. idx .. '] error=' .. tostring(results[2]))
-			return nil
+			error(results[2], 0)
 		end
 	end
 	local function publishRequest(name, wrapped)
